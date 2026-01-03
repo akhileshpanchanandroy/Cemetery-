@@ -1,0 +1,205 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include <cuda.h>
+#include <time.h>
+
+#define MAX_ELEMENTS 8
+#define MAX_ATOMS 1000000
+#define POP_SIZE 256
+#define MAX_GENERATIONS 100
+#define MUTATION_RATE 0.1f
+
+typedef struct {
+    char symbol[3];
+    float conductivity;
+    float electronegativity;
+    float cost;
+} Element;
+
+typedef struct {
+    int elem_index;
+    float fraction;
+} Atom;
+
+// ---------- Periodic Table ----------
+__constant__ Element d_table[MAX_ELEMENTS];
+Element table[MAX_ELEMENTS] = {
+    {"Ag", 1.00f, 1.93f, 1.00f},
+    {"Cu", 0.97f, 1.90f, 0.10f},
+    {"Ni", 0.22f, 1.91f, 0.20f},
+    {"Zn", 0.17f, 1.65f, 0.08f},
+    {"Al", 0.61f, 1.61f, 0.05f},
+    {"Pd", 0.16f, 2.20f, 1.50f},
+    {"Sn", 0.15f, 1.96f, 0.12f},
+    {"Fe", 0.10f, 1.83f, 0.06f}
+};
+
+// ---------- User Input ----------
+int num_elements;
+float step[MAX_ELEMENTS];
+int total_atoms;
+
+// ---------- Genetic Algorithm ----------
+typedef struct {
+    float percent[MAX_ELEMENTS];
+    float fitness;
+} Individual;
+
+Individual population[POP_SIZE];
+Individual best_individual;
+
+// ---------- Atomic Mapping ----------
+void composition_to_atoms(Atom *alloy, float *percent) {
+    int idx = 0;
+    for(int i=0;i<num_elements;i++){
+        int atom_count = (int)(percent[i]*total_atoms/100.0f +0.5f);
+        for(int j=0;j<atom_count && idx<total_atoms;j++){
+            alloy[idx].elem_index = i;
+            alloy[idx].fraction = 1.0f/total_atoms;
+            idx++;
+        }
+    }
+    while(idx<total_atoms){
+        alloy[idx].elem_index=0;
+        alloy[idx].fraction=1.0f/total_atoms;
+        idx++;
+    }
+}
+
+// ---------- GPU Kernel ----------
+__global__ void score_kernel(Atom *d_alloy, int total_atoms, float *d_score) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ float cond_block[256];
+    __shared__ float en_block[256];
+    __shared__ float cost_block[256];
+    int tid = threadIdx.x;
+    cond_block[tid] = 0; en_block[tid]=0; cost_block[tid]=0;
+
+    if(idx<total_atoms){
+        int e = d_alloy[idx].elem_index;
+        float w = (e==0||e==1)?1.15f:1.0f;
+        cond_block[tid]=d_alloy[idx].fraction*d_table[e].conductivity*w;
+        en_block[tid]=d_alloy[idx].fraction*d_table[e].electronegativity;
+        cost_block[tid]=d_alloy[idx].fraction*d_table[e].cost;
+    }
+    __syncthreads();
+
+    for(int s=blockDim.x/2;s>0;s>>=1){
+        if(tid<s){
+            cond_block[tid]+=cond_block[tid+s];
+            en_block[tid]+=en_block[tid+s];
+            cost_block[tid]+=cost_block[tid+s];
+        }
+        __syncthreads();
+    }
+
+    if(tid==0){
+        float cond=cond_block[0], en=en_block[0], cost=cost_block[0];
+        if(cond<0.85f || fabs(en-1.93f)>0.25f || cost>0.5f) return;
+        float score=0.6f*cond - 0.25f*(en-1.93f)*(en-1.93f)-0.15f*cost*cost;
+        atomicMax((int*)d_score,__float_as_int(score));
+    }
+}
+
+// ---------- Fitness Evaluation ----------
+float evaluate_fitness(float *percent){
+    Atom *h_alloy = (Atom*)malloc(sizeof(Atom)*total_atoms);
+    composition_to_atoms(h_alloy, percent);
+    Atom *d_alloy;
+    float init_score=-1.0f;
+    float score_gpu;
+
+    cudaMalloc((void**)&d_alloy,sizeof(Atom)*total_atoms);
+    float *d_score;
+    cudaMalloc((void**)&d_score,sizeof(float));
+    cudaMemcpy(d_alloy,h_alloy,sizeof(Atom)*total_atoms,cudaMemcpyHostToDevice);
+    cudaMemcpyToSymbol(d_table,table,sizeof(Element)*MAX_ELEMENTS);
+    cudaMemcpy(d_score,&init_score,sizeof(float),cudaMemcpyHostToDevice);
+
+    int threads=256;
+    int blocks=(total_atoms+threads-1)/threads;
+    score_kernel<<<blocks,threads>>>(d_alloy,total_atoms,d_score);
+    cudaDeviceSynchronize();
+
+    cudaMemcpy(&score_gpu,d_score,sizeof(float),cudaMemcpyDeviceToHost);
+
+    cudaFree(d_alloy); cudaFree(d_score); free(h_alloy);
+    return score_gpu;
+}
+
+// ---------- Initialize Population ----------
+void init_population(){
+    for(int i=0;i<POP_SIZE;i++){
+        float sum=0.0f;
+        for(int j=0;j<num_elements-1;j++){
+            population[i].percent[j]=((float)rand()/RAND_MAX)*100.0f/num_elements;
+            sum+=population[i].percent[j];
+        }
+        population[i].percent[num_elements-1]=100.0f-sum;
+        population[i].fitness=evaluate_fitness(population[i].percent);
+    }
+}
+
+// ---------- Genetic Algorithm ----------
+void genetic_algorithm(){
+    best_individual.fitness=-1.0f;
+    for(int gen=0;gen<MAX_GENERATIONS;gen++){
+        // Find best in population
+        for(int i=0;i<POP_SIZE;i++){
+            if(population[i].fitness>best_individual.fitness){
+                best_individual=population[i];
+            }
+        }
+
+        // Crossover + Mutation
+        for(int i=0;i<POP_SIZE/2;i++){
+            int p1=i, p2=POP_SIZE-i-1;
+            // Single-point crossover
+            int cp=rand()%num_elements;
+            for(int j=cp;j<num_elements;j++){
+                float temp=population[p1].percent[j];
+                population[p1].percent[j]=population[p2].percent[j];
+                population[p2].percent[j]=temp;
+            }
+            // Mutation
+            for(int j=0;j<num_elements;j++){
+                if(((float)rand()/RAND_MAX)<MUTATION_RATE){
+                    population[p1].percent[j]+=((float)rand()/RAND_MAX-0.5f)*step[j];
+                    population[p2].percent[j]+=((float)rand()/RAND_MAX-0.5f)*step[j];
+                }
+            }
+            population[p1].fitness=evaluate_fitness(population[p1].percent);
+            population[p2].fitness=evaluate_fitness(population[p2].percent);
+        }
+    }
+}
+
+// ---------- Main ----------
+int main(){
+    srand(time(NULL));
+    printf("GPU + CPU Hybrid GA Atomic-Level Silver Alloy Designer\n");
+
+    printf("Enter number of elements (2-%d): ",MAX_ELEMENTS);
+    scanf("%d",&num_elements);
+    if(num_elements<2 || num_elements>MAX_ELEMENTS) return 1;
+
+    for(int i=0;i<num_elements;i++){
+        printf("Enter step %% for %s: ",table[i].symbol);
+        scanf("%f",&step[i]);
+    }
+
+    printf("Enter total number of atoms (1000-1000000): ");
+    scanf("%d",&total_atoms);
+    if(total_atoms<num_elements) return 1;
+
+    init_population();
+    genetic_algorithm();
+
+    printf("\nBest Alloy Composition:\n");
+    for(int i=0;i<num_elements;i++)
+        printf("%s: %.2f%%\n",table[i].symbol,best_individual.percent[i]);
+    printf("Atomic-Level Silver Similarity Score: %.4f\n",best_individual.fitness);
+
+    return 0;
+}
